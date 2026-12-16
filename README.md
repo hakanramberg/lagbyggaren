@@ -44,3 +44,7 @@ Samlingstid och plats kan också anges separat för varje lag i granskningen. Sp
 
 Föräldrabilden visar HK Ankarets logga samt tränare, samlingstid och plats under respektive lag. Ej ifyllda uppgifter markeras som ej angivna.
 
+
+## Tränarportalen
+
+När portalen slår på sin koppling läses det valda lagets trupp och ledarbehörigheter från Tränarportalen via en namngiven Cloudflare-bindning. Gamla personliga länkar används inte i portalläge. Spelarregistret redigeras bara i Tränarportalen. Lagförslag, mötesuppgifter och granskning ligger kvar här. Historik för P2013 kopieras en gång till ett separat arbetsutrymme; gamla rader skrivs inte över. Inga nya spelaruppgifter kopieras till det gamla arbetsutrymmet. Andra lag får egna arbetsutrymmen utan P2013-historik.

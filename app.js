@@ -3,6 +3,9 @@ const $ = s => document.querySelector(s);
 const { POSITIONS, levels } = TeamStore;
 const LOCAL_KEY = 'ankaret-lagbyggaren-v2';
 const shared = window.LAGBYGGAREN_CONFIG?.shared === true;
+const portalAuth = window.LAGBYGGAREN_CONFIG?.auth === 'portal';
+let rosterRevision=null, activeTeam=null;
+const portalUrl='https://hkankaret.hakanramberg.workers.dev/';
 const accessAuth = window.LAGBYGGAREN_CONFIG?.auth === 'access';
 let state = TeamStore.initial(), me = 'local', owner = true, token = '', draft = null, reviewId = null, busy = false, timer;
 let selected = new Set(), selectionKnown = new Set();
@@ -20,6 +23,7 @@ function tab(name) {
   document.querySelectorAll('.tab').forEach(el => { el.classList.toggle('is-active', el.dataset.tab === name); el.setAttribute('aria-current', el.dataset.tab === name ? 'page' : 'false'); });
 }
 function acceptEnvelope(data) {
+  if(portalAuth){if(activeTeam&&activeTeam!==data.team){selected.clear();selectionKnown.clear();invalidate();}activeTeam=data.team;rosterRevision=data.rosterRevision;$('#portalteam').textContent=activeTeam[0].toUpperCase()+'20'+activeTeam.slice(1);}
   state = data.state; me = data.me; owner = data.owner;
   for (const p of state.players) if (!selectionKnown.has(p.id)) { selected.add(p.id); selectionKnown.add(p.id); }
   selected = new Set([...selected].filter(id => state.players.some(p => p.id === id)));
@@ -28,10 +32,10 @@ function acceptEnvelope(data) {
   render();
 }
 async function api(path, body) {
-  const response = await fetch('/api/' + path, { method: body ? 'POST' : 'GET', headers: { ...(!accessAuth ? { Authorization: 'Bearer ' + token } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify({ ...body, version: state.version }) } : {}), signal: AbortSignal.timeout(12000) });
+  const response = await fetch('/api/' + path, { method: body ? 'POST' : 'GET', headers: { ...(!accessAuth ? { Authorization: (portalAuth ? 'Portal ' : 'Bearer ') + token } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify({ ...body, version: state.version, ...(portalAuth?{rosterRevision}:{}) }) } : {}), signal: AbortSignal.timeout(12000) });
   if (!response.headers.get('content-type')?.includes('application/json')) { $('#login').hidden = false; $('#appcontent').hidden = true; throw new Error('Inloggningen behöver förnyas. Välj Logga in igen.'); }
   const data = await response.json();
-  if (response.status === 401 || response.status === 403) { $('#login').hidden = false; $('#appcontent').hidden = true; $('#connection').textContent = accessAuth ? 'Logga in med din godkända e-postadress.' : 'Logga in med din personliga tränarlänk.'; }
+  if (response.status === 401 || response.status === 403) { $('#login').hidden = false; $('#appcontent').hidden = true; $('#connection').textContent = portalAuth ? 'Öppna Lagbyggaren på nytt från Tränarportalen.' : accessAuth ? 'Logga in med din godkända e-postadress.' : 'Logga in med din personliga tränarlänk.'; }
   if (!response.ok) { if (data.state) acceptEnvelope(data); throw new Error(data.error || 'Kunde inte hämta uppgifterna.'); }
   return data;
 }
@@ -50,7 +54,7 @@ async function act(type, data) {
   finally { busy = false; }
 }
 function render() {
-  renderPlayers(); renderLists(); renderCoaches();
+  renderPlayers(); renderLists(); if(!portalAuth)renderCoaches();
   $('#historycount').textContent = state.proposals.filter(p => p.status === 'accepted').length;
   $('#reviewcount').textContent = state.proposals.filter(p => p.status === 'review').length;
   $('#rotationhelp').textContent = state.proposals.some(p => p.status === 'accepted') ? 'De tio senast accepterade tillfällena används. Nyliga lag väger tyngst. Positioner och nivå vägs också in.' : 'När ni har sparat accepterade lag används de här för att prioritera nya lagkamrater.';
@@ -62,7 +66,7 @@ function renderPlayers() {
   $('#keepers').textContent = active.filter(p => p.first === 'MV' || p.second === 'MV').length;
   const search = $('#search').value.toLocaleLowerCase('sv');
   const shown = state.players.filter(p => p.name.toLocaleLowerCase('sv').includes(search));
-  $('#players').innerHTML = shown.length ? shown.map(p => `<div class="player"><input type="checkbox" data-active="${esc(p.id)}" ${selected.has(p.id) ? 'checked' : ''} aria-label="Välj ${esc(p.name)}"><div class="avatar">${esc(p.name.split(' ').map(x => x[0] || '').join('').slice(0, 2))}</div><div class="info"><b>${esc(p.name)}</b><small>${esc(POSITIONS[p.first])}${p.second ? ' · ' + esc(POSITIONS[p.second]) : ''}</small></div><span class="badge">${num(p.level)}</span><button data-edit="${esc(p.id)}" aria-label="Redigera ${esc(p.name)}">Ändra</button><button data-delete="${esc(p.id)}" aria-label="Ta bort ${esc(p.name)}">×</button></div>`).join('') : `<div class="empty">${state.players.length ? 'Ingen spelare matchar sökningen.' : 'Lägg till dina spelare för att komma igång.'}</div>`;
+  $('#players').innerHTML = shown.length ? shown.map(p => `<div class="player"><input type="checkbox" data-active="${esc(p.id)}" ${selected.has(p.id) ? 'checked' : ''} aria-label="Välj ${esc(p.name)}"><div class="avatar">${esc(p.name.split(' ').map(x => x[0] || '').join('').slice(0, 2))}</div><div class="info"><b>${esc(p.name)}</b><small>${esc(POSITIONS[p.first])}${p.second ? ' · ' + esc(POSITIONS[p.second]) : ''}</small></div><span class="badge">${num(p.level)}</span>${portalAuth ? '' : `<button data-edit="${esc(p.id)}" aria-label="Redigera ${esc(p.name)}">Ändra</button><button data-delete="${esc(p.id)}" aria-label="Ta bort ${esc(p.name)}">×</button>`}</div>`).join('') : `<div class="empty">${state.players.length ? 'Ingen spelare matchar sökningen.' : portalAuth ? 'Truppen är tom. Lägg till spelare i Tränarportalen.' : 'Lägg till dina spelare för att komma igång.'}</div>`;
 }
 function options(empty = false) { return (empty ? '<option value="">Ingen andra position</option>' : '') + Object.entries(POSITIONS).map(([v, n]) => `<option value="${v}">${n} (${v})</option>`).join(''); }
 $('#first').innerHTML = options(); $('#second').innerHTML = options(true);
@@ -273,16 +277,18 @@ for (const event of ['pointerdown', 'keydown', 'focus']) window.addEventListener
 document.addEventListener('visibilitychange', () => { if (!document.hidden) lastActivity = Date.now(); });
 async function boot() {
   slotsRender(); targetsRender();
+  if(portalAuth){document.querySelector('[data-tab="coaches"]').hidden=true;$('#loginform').hidden=true;$('#accesslogin').hidden=false;$('#accesslogin').href=portalUrl;$('#accesslogin').textContent='Öppna Tränarportalen';$('#loginintro').textContent='Öppna Lagbyggaren från det aktiva laget i Tränarportalen.';$('#portalteam').hidden=false;$('#add').hidden=true;$('#import').closest('label').hidden=true;$('#demo').hidden=true;$('#export').hidden=true;$('#portal-roster-help').hidden=false;}
   if (accessAuth) { $('#loginform').hidden = true; $('#accesslogin').hidden = false; $('#loginintro').textContent = 'Logga in med din e-postadress. Huvudtränaren måste ha lagt till dig i tränargruppen.'; }
   if (shared) {
-    const incoming = !accessAuth && new URLSearchParams(location.hash.slice(1)).get('key');
-    token = accessAuth ? '' : incoming || localStorage.getItem('lagbyggaren-access') || '';
-    if (incoming) { localStorage.setItem('lagbyggaren-access', incoming); history.replaceState(null, '', location.pathname); }
+    const incoming = !accessAuth && new URLSearchParams(location.hash.slice(1)).get(portalAuth?'portal':'key');
+    const tokenStore=portalAuth?sessionStorage:localStorage,tokenKey=portalAuth?'lagbyggaren-portal-session':'lagbyggaren-access';
+    token=accessAuth?'':incoming||tokenStore.getItem(tokenKey)||'';
+    if(incoming){if(/^[a-f0-9]{64}$/.test(incoming))tokenStore.setItem(tokenKey,incoming);history.replaceState(null,'',location.pathname);}
     $('#appcontent').hidden = true;
-    if (accessAuth || token) await connect(); else { $('#login').hidden = false; $('#connection').textContent = 'Öppna din personliga tränarlänk för att ansluta.'; }
+    if (accessAuth || token) await connect(); else { $('#login').hidden = false; $('#connection').textContent = portalAuth?'Öppna Lagbyggaren från Tränarportalen.':'Öppna din personliga tränarlänk för att ansluta.'; }
     setInterval(async () => {
       if ((!accessAuth && !token) || busy || document.hidden || Date.now() - lastActivity > 300000) return;
-      try { const data = await api('state'); if (data.state.version !== state.version) acceptEnvelope(data); else $('#connection').textContent = `● Delad trupp · ${state.coaches.find(c => c.id === me)?.name || 'Tränare'} · Synkroniserad`; }
+      try { const data = await api('state'); if (data.state.version !== state.version || (portalAuth&&(data.rosterRevision!==rosterRevision||data.team!==activeTeam||JSON.stringify(data.state.coaches)!==JSON.stringify(state.coaches)))) acceptEnvelope(data); else $('#connection').textContent = `● Delad trupp · ${state.coaches.find(c => c.id === me)?.name || 'Tränare'} · Synkroniserad`; }
       catch { $('#connection').textContent = 'Anslutningen avbröts · Försöker igen automatiskt.'; }
     }, window.LAGBYGGAREN_CONFIG?.pollMs || 30000);
   } else {

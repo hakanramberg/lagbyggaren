@@ -32,15 +32,85 @@ async function readBody(request) {
   const bytes = new Uint8Array(total); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   try { return JSON.parse(new TextDecoder().decode(bytes)); } catch { throw new ApiError(400, 'Filen innehåller inte giltiga uppgifter.'); }
 }
+async function portalMode(env){
+  if(env.LAG_PORTAL_MODE!=='true')return false;
+  if(!env.PORTAL_LAG)throw new ApiError(503,'Kopplingen till Tränarportalen saknas.');
+  const enabled=await env.PORTAL_LAG.enabled();
+  if(typeof enabled!=='boolean')throw new ApiError(503,'Tränarportalens läge kunde inte verifieras.');
+  return enabled;
+}
+const teamSchema='CREATE TABLE IF NOT EXISTS portal_workspace (team TEXT PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL CHECK (json_valid(payload)))';
+function portalProjection(data,session){
+  const legacy=data.legacyOwnerId,me=session.members.find(x=>x.me);
+  if(!me||session.members.filter(x=>x.me).length!==1)throw new ApiError(403,'Ingen åtkomst till laget.');
+  const id=m=>m.owner&&legacy?legacy:m.id;
+  const coaches=session.members.map(x=>({id:id(x),name:x.name}));
+  if(new Set(coaches.map(x=>x.id)).size!==coaches.length)throw Error('Ogiltiga ledaridentiteter.');
+  const players=Store.validatePlayers(session.players);
+  const norm=x=>x.trim().normalize('NFC').replace(/\s+/gu,' ').toLocaleLowerCase('sv-SE');
+  const recent=new Intl.Collator('sv-SE',{sensitivity:'base'});
+  const ids=new Set();
+  for(const p of players){
+    const same=(data.legacyPlayers||[]).filter(old=>norm(old.name)===norm(p.name));
+    const exactCount=players.filter(x=>norm(x.name)===norm(p.name)).length;
+    // Keep an old ID only for a unique exact full-name match. Never guess on first names.
+    const chosen=data.rosterIds?.[p.id]||((exactCount===1&&same.length===1&&p.name.includes(' '))?same[0].id:p.id);
+    if(ids.has(chosen))throw Error('Spelaridentiteterna behöver stämmas av.');
+    data.rosterIds[p.id]=chosen;ids.add(chosen);p.id=chosen;
+  }
+  players.sort((a,b)=>recent.compare(a.name.split(/\s+/)[0],b.name.split(/\s+/)[0])||recent.compare(a.name,b.name));
+  return {state:{version:data.version,proposals:data.proposals,players,coaches},me:id(me),owner:me.owner===true,team:session.team,rosterRevision:session.revision};
+}
+async function loadPortalWorkspace(env,team){
+  await env.DB.prepare(teamSchema).run();
+  const read=()=>env.DB.prepare('SELECT version,payload FROM portal_workspace WHERE team=?').bind(team).first();
+  let row=await read();
+  if(!row){
+    const old=team==='p13'?await env.DB.prepare('SELECT version,payload FROM workspace WHERE id = 1').first():null;
+    const source=old?JSON.parse(old.payload):null;
+    // A snapshot migration keeps the legacy workspace intact and inaccessible to the new team storage.
+    const data={proposals:source?.state?.proposals??[],legacyOwnerId:source?.ownerId??null,legacyPlayers:(source?.state?.players??[]).map(({id,name})=>({id,name})),rosterIds:{}};
+    await env.DB.prepare('INSERT OR IGNORE INTO portal_workspace(team,version,payload) VALUES(?,0,?)').bind(team,JSON.stringify(data)).run();
+    row=await read();
+  }
+  const parsed=JSON.parse(row.payload);
+  return {...parsed,version:row.version,rosterIds:parsed.rosterIds??{}};
+}
+async function portalApi(request,env,url){
+  if(!env.DB||!env.PORTAL_LAG)throw new ApiError(503,'Kopplingen till Tränarportalen är inte tillgänglig.');
+  const token=request.headers.get('authorization')?.match(/^Portal ([a-f0-9]{64})$/)?.[1];
+  if(!token)throw new ApiError(401,'Öppna Lagbyggaren i Tränarportalen.');
+  if(request.method!=='GET'&&(request.headers.get('origin')!==url.origin||request.headers.get('sec-fetch-site')==='cross-site'))throw new ApiError(403,'Begäran tillåts inte från en annan webbplats.');
+  const session=await env.PORTAL_LAG.session(token);
+  if(!session||!/^([pf])\d{2}$/.test(session.team)||!Number.isSafeInteger(session.revision)||!Array.isArray(session.members))throw new ApiError(403,'Öppna Lagbyggaren på nytt i Tränarportalen.');
+  const data=await loadPortalWorkspace(env,session.team);
+  const current=portalProjection(data,session);
+  if(request.method==='GET'&&url.pathname==='/api/state')return json(current);
+  if(request.method!=='POST'||url.pathname!=='/api/action')throw new ApiError(403,'Spelare och ledarbehörigheter hanteras i Tränarportalen.');
+  const body=await readBody(request);
+  if(body.version!==current.state.version||body.rosterRevision!==session.revision)return json({error:'Truppen eller lagförslagen har ändrats. Försök igen.',...current},409);
+  if(!/^proposal\.(save|staff|vote|accept)$/.test(body.action?.type||''))throw new ApiError(403,'Spelaruppgifter hanteras i Tränarportalen.');
+  let next;
+  try{next=Store.apply(current.state,body.action,current.me,crypto.randomUUID());}
+  catch(e){throw new ApiError(400,e.message);}
+  const encoded=JSON.stringify({...data,version:undefined,proposals:next.proposals});
+  if(new TextEncoder().encode(encoded).byteLength>MAX_BYTES)throw new ApiError(413,'Gruppens lagring har nått storleksgränsen.');
+  const saved=await env.DB.prepare('UPDATE portal_workspace SET version=?,payload=? WHERE team=? AND version=?').bind(next.version,encoded,session.team,data.version).run();
+  if(saved.meta.changes!==1)return json({error:'En kollega hann spara. Öppna senaste förslaget och försök igen.'},409);
+  return json({...current,state:next});
+}
 export function createHandler(verify = verifyIdentity) {
   return {
     async fetch(request, env) {
       const url = new URL(request.url);
       const links = env.AUTH_MODE === 'links';
-      if (url.pathname === '/config.js' && request.method === 'GET') return new Response('window.LAGBYGGAREN_CONFIG = ' + JSON.stringify({ shared: true, auth: links ? 'links' : 'access', pollMs: 30000, migration: true }) + ';', { headers: { ...headers, 'Content-Type': 'text/javascript; charset=utf-8' } });
+      let usePortal=false;
+      if(url.pathname==='/config.js'||url.pathname.startsWith('/api/'))try{usePortal=await portalMode(env);}catch{if(url.pathname==='/config.js')return new Response('window.LAGBYGGAREN_CONFIG={shared:true,auth:"portal"};',{headers:{...headers,'Content-Type':'text/javascript; charset=utf-8'}});return json({error:'Kopplingen till Tränarportalen är inte tillgänglig.'},503);}
+      if (url.pathname === '/config.js' && request.method === 'GET') return new Response('window.LAGBYGGAREN_CONFIG = ' + JSON.stringify({ shared: true, auth: usePortal ? 'portal' : links ? 'links' : 'access', pollMs: 30000, migration: true }) + ';', { headers: { ...headers, 'Content-Type': 'text/javascript; charset=utf-8' } });
       if (url.pathname === '/health') return json({ ok: true });
       if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
       try {
+        if(usePortal)return await portalApi(request,env,url);
         if (!env.DB) throw new ApiError(503, 'Gemensam lagring är inte konfigurerad.');
         let email, linkHash;
         if (links) {
