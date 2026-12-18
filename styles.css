@@ -79,7 +79,6 @@ input:not([type=checkbox]),select,textarea{border-color:#d6cdd0;padding:9px 10px
  #buildView>.panel{min-width:0}
  #players{max-height:clamp(400px,60vh,700px);overflow-y:auto;padding-right:6px}
  .results .teams,#history .teams{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
- .settings{position:sticky;top:76px}
  #login,#coachesView{max-width:46rem;margin:auto}
 }
 @media(max-width:700px){
